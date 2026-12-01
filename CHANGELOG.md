@@ -2,6 +2,22 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 维护。
 
+## [0.1.1] - 2026-12-02
+
+### Fixed
+
+- **保护名单双保险缺口**：`internal/svcop/unit.go` 的族级前缀补 `dbus` / `ssh` / `sshd`（此前只有 `dbus-` / 具名 `ssh.service`/`sshd.service`），使 `dbus.socket`、`ssh.socket`、`sshd@eth0.service` 等形态在插件层与内核 ADR-0073 §3.3 形状层保护名单（`kore.service`/`systemd-*`/`dbus*`/`ssh*`/`sshd*`）逐字对齐，不再漏判。
+- **不可用原因精确化**：`service.start`/`stop`/`restart`/`reload`/`enable`/`disable` 的 `error.detail.reason` 不再复用「形状表只开放只读子命令」的过期口径，改为如实说明 ADR-0073 已开放写动词、但当前钉住的 SDK（`pkg/pluginapi` v0.1.4）未含该扩展且写动词形状无追加面（unit 无法在运行期传入）；`service.config.set` 的错误信息明确指向 ADR-0073 §3.4/§6 的后续计划（systemd drop-in 写类别 + `daemon-reload` 形状）。
+
+### Added
+
+- `tests/fault/control_test.go`：`KORE_REAL_FAULT=1` 门控的**真实** unit 控制面注入——自建 user scope sleep 服务，`start` → `is-active=active` → `stop` → `is-active=inactive` → `enable`/`disable` 自启状态翻转；前置条件不满足时 `t.Skip` 并打印精确原因（不伪成功）。
+- `internal/svcop/unit_test.go` 补内核保护名单 socket / 实例形态的成对断言（`dbus.socket`、`ssh.socket`、`sshd@eth0.service` 等）。
+
+### Security
+
+- 本版本**未**解除任何写能力：6 个 `systemctl` 写方法与 `config.set` 仍返回 `E_UNSUPPORTED` + `available=false` + 可操作提示。内核形状表虽已开放写动词，但存在结构性阻塞（无 Tail 追加面 ⇒ unit 只能写死在安装期声明；无已发布 SDK 含 ADR-0073），详见 `kore/.agents/verify/svc-unblock.md`。
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

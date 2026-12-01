@@ -162,16 +162,34 @@ func normalizedFilter(raw string) string {
 }
 
 // unsupportedWrite 构造写动作的结构化不可用响应（ADR-0018：禁止伪成功）。
+//
+// 6 个 systemctl 写动词与 config.set 的阻塞原因**不同**，错误信息按类型分叉：
+//   - systemctl 写动词：ADR-0073 已在形状表开放，但当前 SDK/内核尚未具备可消费的
+//     run-time unit 参数形态（无 Tail），且本插件钉住的 SDK 未含该变更——见报告
+//     kore/.agents/verify/svc-unblock.md；不是「形状表没开」的旧口径。
+//   - config.set：ADR-0073 §3.4 明确不落 systemd drop-in 写类别，指向后续计划。
 func unsupportedWrite(label, verb string) *pluginapi.Error {
+	reason, hint, message := writeUnavailableDetail(label, verb)
 	detail, _ := json.Marshal(writeUnavailable{
 		Available: false,
 		Action:    verb,
 		Label:     label,
-		Reason:    "服务" + label + "需要宿主 root 权限，而内核的受控命令形状表只开放 systemctl 的只读子命令（status/show/cat/is-active/list-units 等）；start/stop/restart/enable/disable/daemon-reload 不在白名单内，插件无法声明这些受控动作，按 ADR-0018 也不得自行提权。",
-		Hint:      "请在宿主终端执行 systemctl " + systemctlVerb(verb) + " <服务名>；本页仍可查看状态、日志与配置。我们不会伪造成功。",
+		Reason:    reason,
+		Hint:      hint,
 	})
-	message := "该操作在当前版本不可用：服务" + label + "需要 root 权限，而受控提权通道未开放 systemctl 写动词"
 	return &pluginapi.Error{Code: pluginapi.E_UNSUPPORTED, Message: message, Detail: detail}
+}
+
+// writeUnavailableDetail 返回按动词分类的不可用原因/提示/摘要。
+func writeUnavailableDetail(label, verb string) (reason, hint, message string) {
+	if verb == "config.set" {
+		return "service.config.set 需要写 /etc/systemd/system/<unit>.d/ 并执行 daemon-reload。ADR-0073 §3.4 明确本轮不落 systemd drop-in 的 file_write 类别，daemon-reload 也未进受控命令形状表；按 ADR-0073 §6 复审条件 3，需先扩内核 file_write 的文件模型（单文件/受控块合并 + 块级回滚）并单独出 ADR 后才能实现。",
+			"当前只能只读查看配置（service.config.get）。后续计划见 kore/docs/DECISIONS/0073-host-admin-root-surface.md §3.4/§6；在宿主终端手工编辑 drop-in 后执行 systemctl daemon-reload 是临时替代路径。",
+			"service.config.set 尚未实现：等待 ADR-0073 后续卡（systemd drop-in 写类别 + daemon-reload 形状），当前只读可用"
+	}
+	return "服务" + label + "需要宿主 root 权限。ADR-0073 已在内核形状表开放 systemctl 写动词，但当前钉住的 SDK（pkg/pluginapi v0.1.4，github.com/pengtang1024/kore）尚未含该扩展；且写动词形状没有 Tail 追加面、unit 只能写死在声明 argv 里，无法接受运行时选定的服务名。按 ADR-0018 插件不得自行提权，因此在 SDK 形态与内核内核版本满足前保持诚实拒绝，详见 kore/.agents/verify/svc-unblock.md。",
+		"请在宿主终端执行 systemctl " + systemctlVerb(verb) + " <服务名>；本页仍可查看状态、日志与配置。我们不会伪造成功。",
+		"该操作在当前版本不可用：服务" + label + "等待 ADR-0073 写动词的可消费 SDK 形态与内核升级"
 }
 
 // systemctlVerb 把业务动词映射成对应的 systemctl 子命令（供提示文案使用）。

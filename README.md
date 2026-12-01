@@ -3,12 +3,14 @@
 kore 的**服务管理插件**（id `service`，深度等级 `production`）：面向宿主 systemd 单元的
 列表 / 详情 / 日志 / 配置查看，外加开机启动项总览与危险单元保护名单。
 
-> **权限口径先看清楚（ADR-0018）**：插件以低权用户运行，**永不自行提权**。启停 / 自启开关 /
-> drop-in 写入都需要宿主 root，而内核受控命令形状表目前只开放 `systemctl` 的**只读**子命令
-> （`status`/`show`/`cat`/`is-active`/`is-enabled`/`list-units`/`list-unit-files`），
-> `start`/`stop`/`restart`/`enable`/`disable`/`daemon-reload` 不在白名单内。因此这些写方法
-> **一律返回 `E_UNSUPPORTED` + `available=false` + 可操作提示**——不会返回「成功」。
-> 这是结构性事实，不是缺陷；要改它须先在 `kore` 仓走 ADR 扩形状表。
+> **权限口径先看清楚（ADR-0018 / ADR-0073）**：插件以低权用户运行，**永不自行提权**。
+> ADR-0073 已在内核形状表开放 `systemctl` 的 6 个写动词
+> （`start`/`stop`/`restart`/`reload`/`enable`/`disable` + `<unit>`，保护名单在形状层拒绝），
+> 但当前存在**结构性阻塞**：写动词形状没有 Tail 追加面，unit 只能写死在安装期声明 argv 里
+> （无法接受运行时选定的服务名）；且本插件钉住的 `pkg/pluginapi` v0.1.4 尚未包含 ADR-0073。
+> 因此 6 个写方法与 `config.set` **仍一律返回 `E_UNSUPPORTED` + `available=false` + 可操作提示**，
+> 不会返回「成功」。这是诚实边界，不是缺陷；完整证据与解冻条件见
+> `kore/.agents/verify/svc-unblock.md`。
 
 ## 做什么
 
@@ -85,7 +87,7 @@ requires[] / wants[] / protection / can_control / control_reason`。
    再判一次，防止用实例名绕过。`service.protected` 可查完整清单与原因。
 4. **结构化降级**：无 systemd / 无 `systemctl` / 无 `journalctl` 时返回
    `available=false` + 非空 `error` + 可操作 `hint`，**绝不返回空列表冒充「没有服务」**。
-5. **只读优先**：本版本没有任何真正改变宿主状态的路径；写方法的存在只为给前端稳定契约。
+5. **只读优先**：本版本未解冻任何宿主写路径；6 个写方法与 `config.set` 只保留方法名给前端稳定契约，调用一律 `E_UNSUPPORTED`。详细阻塞原因见 `kore/.agents/verify/svc-unblock.md`。
 
 ## 能力声明
 

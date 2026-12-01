@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -113,4 +114,58 @@ func TestLogsLimitAndSince(t *testing.T) {
 	if _, _, _, err := ops.Logs(ctx, "a.service", LogOptions{Since: "-9999d"}); err == nil {
 		t.Fatal("非法时间窗必须报错，不能拼进命令")
 	}
+}
+
+// TestProbeConcurrentSafe 并发探测必须只执行一次且零数据竞争（-race 下验证）。
+//
+// 判据有两侧：① 所有 goroutine 拿到同一份一致快照（不能有半初始化的 env）；
+// ② 探测只真正跑一次——用计数执行器证明 16 个并发调用没有触发 16 次 exec。
+// 这条用例锁的是 ADR-0018「Environment 是只读共享状态」的并发前提。
+func TestProbeConcurrentSafe(t *testing.T) {
+	exec := &countingExecutor{output: "systemd 259"}
+	ops := NewService(Options{Executor: exec, HasSystemd: func() bool { return true }})
+
+	const workers = 16
+	results := make([]Environment, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			results[slot] = ops.Probe(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	for i, env := range results {
+		if !env.Available || !env.HasJournal {
+			t.Fatalf("第 %d 个并发调用拿到不完整快照: %+v", i, env)
+		}
+	}
+	// systemctl --version + journalctl --version = 2 次；并发不得放大成 2×workers。
+	if got := exec.calls(); got != 2 {
+		t.Fatalf("探测应只执行一次（2 条探针命令），实际执行 %d 次", got)
+	}
+}
+
+// countingExecutor 统计 Run 调用次数（并发安全），用于断言探测只跑一次。
+type countingExecutor struct {
+	mu     sync.Mutex
+	n      int
+	output string
+}
+
+func (c *countingExecutor) Run(context.Context, string, ...string) ([]byte, error) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return []byte(c.output), nil
+}
+
+func (c *countingExecutor) LookPath(name string) (string, error) { return "/usr/bin/" + name, nil }
+
+func (c *countingExecutor) calls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }

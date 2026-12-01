@@ -53,9 +53,13 @@ var protectedUnits = map[string]string{
 	"systemd-timesyncd.service": "时间同步：停止后时钟可能漂移",
 }
 
-// protectedPrefixes 是「族」级保护：systemd-* 与 dbus-* 的核心组件都在此列，
-// 逐个枚举既易漏又会随版本漂移，因此按前缀再拦一道。
-var protectedPrefixes = []string{"systemd-", "dbus-", "polkit"}
+// protectedPrefixes 是「族」级保护：内核 ADR-0073 §3.3 的形状层保护名单
+// （kore.service / systemd-* / dbus* / ssh* / sshd*）在此逐字对齐，另加本插件
+// 自主认定的 polkit / 业务高风险族。逐个枚举既易漏又会随版本漂移，按前缀再拦一道。
+//
+// 注意 dbus 与 ssh 用**裸前缀**（不是 dbus-/ssh-）：`dbus.socket` / `ssh.socket`
+// 这类 socket 单元同样受内核保护，漏掉就会在插件层出现双保险缺口。
+var protectedPrefixes = []string{"systemd-", "dbus", "ssh", "sshd", "polkit"}
 
 // ValidateUnitName 校验 unit 名形状；不合法返回可操作的中文原因。
 //

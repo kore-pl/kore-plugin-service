@@ -75,6 +75,17 @@ func TestCheckProtection(t *testing.T) {
 			t.Fatalf("%q 属于保护前缀族，必须受保护", unit)
 		}
 	}
+	// 内核 ADR-0073 §3.3 形状层保护名单的 socket / 实例形态必须在插件层同步命中，
+	// 否则「形状层拒绝 + 插件层二次校验」的双保险出现缺口。
+	for _, unit := range []string{
+		"dbus.socket", "ssh.socket", "sshd@eth0.service", "ssh@tty1.service",
+		"systemd-journald.socket", "kore.service",
+	} {
+		protection := CheckProtection(unit)
+		if !protection.Protected || !protection.RequiresAck {
+			t.Fatalf("%q 命中内核保护名单，插件层必须拒绝且要求二次确认：%+v", unit, protection)
+		}
+	}
 	if CheckProtection("myapp.service").Protected {
 		t.Fatal("普通业务单元不应被标记为受保护")
 	}

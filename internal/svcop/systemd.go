@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -103,6 +104,11 @@ type Service struct {
 	systemd  bool
 	journal  bool
 	probedAt time.Time
+
+	// once 保证环境探测只执行一次；探测结果（env / journal）只在该闭包内写入，
+	// 其余 goroutine 经 Once 的 happens-before 边界读到一致的快照，避免并发探测
+	// 时对 s.env / s.journal 的数据竞争（ADR-0018 的 Environment 是只读共享状态）。
+	once sync.Once
 }
 
 // Options 是 NewService 的参数。
@@ -136,41 +142,45 @@ func detectSystemd() bool {
 }
 
 // Probe 探测环境与命令可用性；结果缓存到 Service 上（一次进程生命周期内有效）。
+//
+// 并发安全：所有写入都发生在 once.Do 的闭包内，Once 的 happens-before 边界保证
+// 任一调用者读到的 env / journal 都是完整快照（探测本身会 exec 子进程，重复执行既慢
+// 又会在 -race 下暴露对共享字段的竞争）。
 func (s *Service) Probe(ctx context.Context) Environment {
-	if s.env.Available || s.env.Reason != "" {
-		return s.env
-	}
+	s.once.Do(func() { s.env = s.probe(ctx) })
+	return s.env
+}
+
+// probe 执行一次真实探测并返回快照；只允许由 once.Do 调用。
+func (s *Service) probe(ctx context.Context) Environment {
 	if !s.systemd {
-		s.env = Environment{
+		return Environment{
 			Available: false,
 			Reason:    "当前宿主没有运行 systemd（未检测到 /run/systemd/system）",
 			Hint:      "本插件的服务管理依赖 systemd。容器或 Alpine 等无 systemd 环境无法使用；如需管理进程请改用「进程管理」插件。",
 		}
-		return s.env
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, detectTimeout)
 	defer cancel()
 	if _, err := s.exec.Run(probeCtx, "systemctl", "--version"); err != nil {
-		s.env = Environment{
+		return Environment{
 			Available: false,
 			Reason:    "systemd 存在但 systemctl 命令不可用：" + err.Error(),
 			Hint:      "请确认宿主已安装 systemd 并在 PATH 的标准目录内（/usr/bin、/bin）；修复后重新打开本页。",
 		}
-		return s.env
 	}
 	// journalctl 单独探测：日志能力缺失不应让整个服务页不可用。
 	s.journal = true
 	if _, err := s.exec.Run(probeCtx, "journalctl", "--version"); err != nil {
 		s.journal = false
 	}
-	s.env = Environment{
+	return Environment{
 		Available:     true,
 		HasJournal:    s.journal,
 		CanControl:    false,
 		ControlReason: "服务启停/自启开关需要宿主 root 权限，而内核的受控命令形状表目前只开放 systemctl 的只读子命令（status/show/cat/is-active/list-units 等），start/stop/restart/enable/disable 无法被声明为受控动作，插件按 ADR-0018 不能自行提权。",
 		ControlHint:   "在宿主终端执行 systemctl start|stop|restart <服务名>；本页仍可用于查看状态、日志与配置。我们不会伪造成功。",
 	}
-	return s.env
 }
 
 // Environment 返回最近一次探测结果（未探测时先探测）。
