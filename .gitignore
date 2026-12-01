@@ -1,0 +1,10 @@
+# 跨仓 replace 只允许放本地 workspace 文件，禁止提交（G-17）。
+go.work
+go.work.sum
+
+# 构建与打包产物。
+bin/
+dist/
+
+# 发版复核证据：本地保留、不入库（保持 HEAD==tag）
+RELEASE-EVIDENCE.md

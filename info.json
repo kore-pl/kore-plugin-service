@@ -1,0 +1,34 @@
+{
+  "id": "service",
+  "name": "服务管理插件",
+  "version": "0.1.0",
+  "protocol": "kore.plugin.v1",
+  "lifecycle": "lazy",
+  "depth_level": "production",
+  "entry": "bin/service",
+  "capabilities": [
+    "system:read"
+  ],
+  "method_capabilities": {
+    "service.list": "system:read",
+    "service.status": "system:read",
+    "service.logs": "system:read",
+    "service.config.get": "system:read",
+    "service.startup.list": "system:read",
+    "service.protected": "system:read",
+    "service.environment": "system:read"
+  },
+  "triggers": [],
+  "requires_kore": ">=0.1.0 <0.2.0",
+  "resources": {
+    "memory_mb": 6,
+    "cpu_quota": "15%",
+    "pids_max": 16
+  },
+  "depends_on": [],
+  "conflicts": [],
+  "scenario_tags": [
+    "ops"
+  ],
+  "size_bytes": 1490979
+}
