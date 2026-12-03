@@ -2,6 +2,33 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 维护。
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- **解除服务启停写能力的结构性阻塞**：`service.start` / `stop` / `restart` / `reload` /
+  `enable` / `disable` 落地——低权进程经内核 root-action 通道（`systemctl <verb>` +
+  unit 走 ADR-0073 受控 Tail）执行；root 直跑时同路径。
+- **执行后回读校验**：写动作返回 `applied` 与回读的 `active_state` / `enabled`；
+  命令退出 0 但状态未变时返回 `E_UPSTREAM`（`ErrNotApplied`），不伪成功。
+- **受保护单元二次确认**：命中保护名单（kore / systemd-* / dbus* / ssh* / polkit 等）
+  且未带 `danger_ack=true` 时返回 `E_CONFIRM_REQUIRED`，不把危险操作交给下游。
+- `info.json` 声明 6 条 `root_actions`（`systemctl-start` … `systemctl-disable`）并申请
+  `system:admin`；`requires_kore` 收紧为 `>=0.1.15 <0.2.0`（Tail 形状随该版本发布）。
+- `rootaction_client.go`：UDS + bearer 的 root-action 客户端（与 firewall / dns 同口径）。
+- 测试：`internal/svcop/control_test.go` 覆盖成功/回读不符/受保护缺确认/无通道四类路径；
+  `env_test.go` 改为按通道注入判定 `can_control`。
+
+### Changed
+
+- `service.environment` 的 `can_control` 不再是常量 `false`：按「root 直跑或内核通道可用」
+  运行期判定；不可用时仍给出原因与替代路径。
+
+### Security
+
+- 插件仍永不自行提权；写动作只经内核受控形状（受保护 unit 在形状层拒绝）。
+- `config.set`（systemd drop-in 写入）仍无内核受控写类别，继续 `E_UNSUPPORTED`。
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

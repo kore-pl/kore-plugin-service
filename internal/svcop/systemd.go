@@ -109,6 +109,11 @@ type Service struct {
 	// 其余 goroutine 经 Once 的 happens-before 边界读到一致的快照，避免并发探测
 	// 时对 s.env / s.journal 的数据竞争（ADR-0018 的 Environment 是只读共享状态）。
 	once sync.Once
+
+	// rootAction 是内核提权通道；nil 表示不可用（非 root 时写动作 fail-closed）。
+	rootAction RootActionFunc
+	// root 报告当前是否 root；nil 时用 os.Geteuid()==0。
+	root func() bool
 }
 
 // Options 是 NewService 的参数。
@@ -119,6 +124,9 @@ type Options struct {
 	Root func() bool
 	// HasSystemd 可空；nil 时按 /run/systemd/system 探测。
 	HasSystemd func() bool
+	// RootAction 是内核 root-action 通道（KORE_KERNEL_SOCK/TOKEN 齐备时注入）；
+	// nil 表示通道不可用，非 root 写动作按 E_NEED_ROOT 拒绝。
+	RootAction RootActionFunc
 }
 
 // NewService 构造执行面并探测环境（探测本身不产生副作用）。
@@ -131,7 +139,10 @@ func NewService(opts Options) *Service {
 	if hasSystemd == nil {
 		hasSystemd = detectSystemd
 	}
-	return &Service{exec: exec, systemd: hasSystemd(), probedAt: time.Now()}
+	return &Service{
+		exec: exec, systemd: hasSystemd(), probedAt: time.Now(),
+		rootAction: opts.RootAction, root: opts.Root,
+	}
 }
 
 // detectSystemd 按 /run/systemd/system 判定宿主是否有 systemd 在跑
@@ -174,12 +185,23 @@ func (s *Service) probe(ctx context.Context) Environment {
 	if _, err := s.exec.Run(probeCtx, "journalctl", "--version"); err != nil {
 		s.journal = false
 	}
+	// 写动作可用性：root 直跑，或非 root 但内核已注入 root-action 通道。
+	// 这是运行期真实判定，不再写死 false——旧口径（「形状表只开只读」）已被
+	// ADR-0073 增补推翻：systemctl 写动词 + unit Tail 已在内核落地。
+	canControl := s.isRoot() || s.rootAction != nil
+	reason, hint := "", ""
+	if !canControl {
+		reason = "服务启停/自启开关需要宿主 root 权限；当前进程非 root 且内核未注入 root-action 通道，" +
+			"插件按 ADR-0018 不能自行提权"
+		hint = "请确认 kored 以 root 运行并升级到包含 ADR-0073 Tail 的内核版本；" +
+			"在此之前可在宿主终端执行 systemctl start|stop|restart <服务名>，本页仍可查看状态、日志与配置"
+	}
 	return Environment{
 		Available:     true,
 		HasJournal:    s.journal,
-		CanControl:    false,
-		ControlReason: "服务启停/自启开关需要宿主 root 权限，而内核的受控命令形状表目前只开放 systemctl 的只读子命令（status/show/cat/is-active/list-units 等），start/stop/restart/enable/disable 无法被声明为受控动作，插件按 ADR-0018 不能自行提权。",
-		ControlHint:   "在宿主终端执行 systemctl start|stop|restart <服务名>；本页仍可用于查看状态、日志与配置。我们不会伪造成功。",
+		CanControl:    canControl,
+		ControlReason: reason,
+		ControlHint:   hint,
 	}
 }
 

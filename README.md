@@ -4,12 +4,11 @@ kore 的**服务管理插件**（id `service`，深度等级 `production`）：�
 列表 / 详情 / 日志 / 配置查看，外加开机启动项总览与危险单元保护名单。
 
 > **权限口径先看清楚（ADR-0018 / ADR-0073）**：插件以低权用户运行，**永不自行提权**。
-> ADR-0073 已在内核形状表开放 `systemctl` 的 6 个写动词
-> （`start`/`stop`/`restart`/`reload`/`enable`/`disable` + `<unit>`，保护名单在形状层拒绝），
-> 但当前存在**结构性阻塞**：写动词形状没有 Tail 追加面，unit 只能写死在安装期声明 argv 里
-> （无法接受运行时选定的服务名）；且本插件钉住的 `pkg/pluginapi` v0.1.4 尚未包含 ADR-0073。
-> 因此 6 个写方法与 `config.set` **仍一律返回 `E_UNSUPPORTED` + `available=false` + 可操作提示**，
-> 不会返回「成功」。这是诚实边界，不是缺陷；完整证据与解冻条件见
+> `start`/`stop`/`restart`/`reload`/`enable`/`disable` 六个写动词经内核 root-action 通道执行
+> （`systemctl <verb>` + unit 走 ADR-0073 受控 Tail，受保护 unit 在形状层拒绝），
+> 执行后回读 `ActiveState` / `UnitFileState` 校验，未生效返回 `E_UPSTREAM` 而不是成功。
+> `config.set`（systemd drop-in 写入）仍无内核受控写类别，返回 `E_UNSUPPORTED` + 可操作提示。
+> 完整证据与边界见
 > `kore/.agents/verify/svc-unblock.md`。
 
 ## 做什么

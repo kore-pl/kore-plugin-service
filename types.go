@@ -124,6 +124,14 @@ type protectedView struct {
 	Reason string `json:"reason"`
 }
 
+// controlParams 是 6 个 systemctl 写动词的统一参数。
+type controlParams struct {
+	// Unit 是单元名（必须匹配白名单形状）。
+	Unit string `json:"unit"`
+	// DangerAck 是受保护单元的二次确认；未提供时对保护名单内的单元拒绝执行。
+	DangerAck bool `json:"danger_ack"`
+}
+
 // writeUnavailable 是写动作不可用的结构化详情（放进 Error.Detail）。
 type writeUnavailable struct {
 	// Available 恒为 false：写动作确实没执行。

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,6 +16,10 @@ import (
 // callTimeout 是单次业务方法的内部预算（内核 15s 上限内的保守值）。
 const callTimeout = 13 * time.Second
 
+// codeConfirmRequired 是「受保护单元缺二次确认」的插件侧错误码，与 firewall
+// 的同名口径一致（内核错误码表没有该项，属插件业务语义）。
+const codeConfirmRequired = "E_CONFIRM_REQUIRED"
+
 // businessVerbs 是 service 插件的业务方法清单：info.json 的 method_capabilities、
 // 方法分发与一致性测试共用这一份事实来源。新增方法必须同步实现、info.json 与测试。
 var businessVerbs = []string{
@@ -23,10 +28,12 @@ var businessVerbs = []string{
 	"startup.list", "protected", "environment",
 }
 
-// writeVerbs 是需要宿主 root 的写动作。它们在本版本**不可用**：内核受控命令形状表
-// 对 systemctl 只开放只读子命令，root_actions 在安装期会被 ValidateRootAction 拒绝，
-// 因此插件没有可用的提权通道（ADR-0018）。这里保留方法名是为了给前端稳定契约，
-// 调用一律返回 E_UNSUPPORTED + 可操作提示，绝不伪成功。
+// writeVerbs 是需要宿主 root 的写动作。
+//
+// 6 个 systemctl 动词已可用：非 root 时经内核 root-action 通道执行（ADR-0073 的
+// 「固定动词 + unit 走受控 Tail」形状），执行后回读 ActiveState / UnitFileState 校验。
+// config.set（写 systemd drop-in）仍不可用：内核没有对应的 file_write 类别与
+// daemon-reload 形状，按 ADR-0073 §3.4 继续 E_UNSUPPORTED。
 var writeVerbs = map[string]string{
 	"start":      "启动",
 	"stop":       "停止",
@@ -82,9 +89,21 @@ func normalizeMethod(method, id string) (string, bool) {
 func callVerb(verb string, raw json.RawMessage, ops *svcop.Service, logger *slog.Logger) (json.RawMessage, *pluginapi.Error) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	// 写动词先于任何执行判断：它们的不可用是结构性事实，不是参数错误。
-	if label, isWrite := writeVerbs[verb]; isWrite {
-		return nil, unsupportedWrite(label, verb)
+	// config.set 仍无受控通道：这是结构性事实，不是参数错误。
+	if verb == "config.set" {
+		return nil, unsupportedWrite(writeVerbs[verb], verb)
+	}
+	// 6 个 systemctl 写动词：校验参数 → 经 root-action / root 直跑 → 回读校验。
+	if _, isControl := writeVerbs[verb]; isControl {
+		var params controlParams
+		if perr := decodeParams(raw, &params, verb); perr != nil {
+			return nil, perr
+		}
+		result, env, err := ops.Control(ctx, verb, params.Unit, params.DangerAck)
+		if err != nil {
+			return nil, mapControlError(err, verb, env)
+		}
+		return marshal(result, verb)
 	}
 	switch verb {
 	case "environment":
@@ -200,6 +219,43 @@ func systemctlVerb(verb string) string {
 	default:
 		return verb
 	}
+}
+
+// mapControlError 把写动作错误翻成协议错误码（结构化，不吞错）。
+//
+// 分类口径：
+//   - 受保护单元缺二次确认 → E_CONFIRM_REQUIRED（提示带 danger_ack）；
+//   - 非 root 且无提权通道 → E_NEED_ROOT（不退化成 E_UNAUTHORIZED）；
+//   - 回读未生效 → E_UPSTREAM（命令说成功但状态没变，必须让用户知道）；
+//   - 宿主无 systemd → E_UNSUPPORTED。
+func mapControlError(err error, verb string, env svcop.Environment) *pluginapi.Error {
+	switch {
+	case errors.Is(err, svcop.ErrConfirmRequired):
+		return errorWithHint(codeConfirmRequired, err.Error(),
+			"该服务属于系统核心组件。确认要操作后，带 danger_ack=true 重新提交。")
+	case errors.Is(err, svcop.ErrNoChannel):
+		code := pluginapi.E_NEED_ROOT
+		if env.Available {
+			code = pluginapi.E_UNSUPPORTED
+		}
+		return errorWithHint(code, "服务"+writeVerbs[verb]+"失败："+err.Error(),
+			"请确认 kored 以 root 运行并升级到包含 ADR-0073 Tail 的内核版本；本条未执行，状态未改变。")
+	case errors.Is(err, svcop.ErrNotApplied):
+		return errorWithHint(pluginapi.E_UPSTREAM,
+			"服务"+writeVerbs[verb]+"命令已提交，但回读未确认生效："+err.Error(),
+			"请查看该服务日志（service.logs）与 systemctl status 输出；我们不会把未生效记成成功。")
+	default:
+		return mapError(err, verb)
+	}
+}
+
+// errorWithHint 构造带可操作提示的错误（SDK v0.1.4 的 Error 没有 Hint 字段，
+// 提示统一放进 detail.hint，与其它插件口径一致）。
+func errorWithHint(code, message, hint string) *pluginapi.Error {
+	detail, _ := json.Marshal(struct {
+		Hint string `json:"hint"`
+	}{Hint: hint})
+	return &pluginapi.Error{Code: code, Message: message, Detail: detail}
 }
 
 // mapError 把执行面错误翻成协议错误码（结构化，不吞错）。

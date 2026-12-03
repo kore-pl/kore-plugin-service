@@ -1,13 +1,15 @@
 {
   "id": "service",
   "name": "服务管理插件",
-  "version": "0.1.1",
+  "description": "systemd 单元列表 / 详情 / 日志 / 配置只读查看，以及 start / stop / restart / reload / enable / disable 受控写：低权进程经内核 root-action 通道执行（固定动词 + unit 走受控 Tail），执行后回读 ActiveState / UnitFileState 校验，回读不符即报错；受保护单元需 danger_ack 二次确认。drop-in 写入（config.set）暂无内核受控写类别，如实返回 E_UNSUPPORTED。",
+  "version": "0.2.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
   "entry": "bin/service",
   "capabilities": [
-    "system:read"
+    "system:read",
+    "system:admin"
   ],
   "method_capabilities": {
     "service.list": "system:read",
@@ -16,10 +18,16 @@
     "service.config.get": "system:read",
     "service.startup.list": "system:read",
     "service.protected": "system:read",
-    "service.environment": "system:read"
+    "service.environment": "system:read",
+    "service.start": "system:admin",
+    "service.stop": "system:admin",
+    "service.restart": "system:admin",
+    "service.reload": "system:admin",
+    "service.enable": "system:admin",
+    "service.disable": "system:admin"
   },
   "triggers": [],
-  "requires_kore": ">=0.1.0 <0.2.0",
+  "requires_kore": ">=0.1.15 <0.2.0",
   "resources": {
     "memory_mb": 6,
     "cpu_quota": "15%",
@@ -30,5 +38,44 @@
   "scenario_tags": [
     "ops"
   ],
-  "size_bytes": 1491851
+  "size_bytes": 1491851,
+  "requires_root": false,
+  "root_actions": [
+    {
+      "id": "systemctl-start",
+      "argv": ["systemctl", "start"],
+      "timeout_s": 30,
+      "description": "启动 systemd 单元（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    },
+    {
+      "id": "systemctl-stop",
+      "argv": ["systemctl", "stop"],
+      "timeout_s": 30,
+      "description": "停止 systemd 单元（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    },
+    {
+      "id": "systemctl-restart",
+      "argv": ["systemctl", "restart"],
+      "timeout_s": 30,
+      "description": "重启 systemd 单元（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    },
+    {
+      "id": "systemctl-reload",
+      "argv": ["systemctl", "reload"],
+      "timeout_s": 30,
+      "description": "重载 systemd 单元（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    },
+    {
+      "id": "systemctl-enable",
+      "argv": ["systemctl", "enable"],
+      "timeout_s": 30,
+      "description": "开启 systemd 单元开机自启（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    },
+    {
+      "id": "systemctl-disable",
+      "argv": ["systemctl", "disable"],
+      "timeout_s": 30,
+      "description": "关闭 systemd 单元开机自启（unit 由插件按受控形状追加；受保护单元在形状层拒绝）"
+    }
+  ]
 }

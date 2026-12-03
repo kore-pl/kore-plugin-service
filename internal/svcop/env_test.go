@@ -45,25 +45,44 @@ func TestProbeSystemctlMissing(t *testing.T) {
 	}
 }
 
-// TestProbeAvailableAlwaysReportsControlUnavailable 是本插件最重要的诚实性断言：
-// 即使 systemd 完全可用，can_control 也必须为 false 且给出原因与替代路径。
-func TestProbeAvailableAlwaysReportsControlUnavailable(t *testing.T) {
+// TestProbeWithoutChannelReportsControlUnavailable：非 root 且未注入 root-action
+// 通道时，can_control 必须为 false 且给出原因与替代路径。
+func TestProbeWithoutChannelReportsControlUnavailable(t *testing.T) {
 	ops := NewService(Options{
 		Executor:   &fakeExecutor{output: "systemd 259"},
 		HasSystemd: func() bool { return true },
+		Root:       func() bool { return false },
 	})
 	env := ops.Probe(context.Background())
 	if !env.Available {
 		t.Fatalf("探测成功时 available 应为 true: %+v", env)
 	}
 	if env.CanControl {
-		t.Fatal("写动作不可用是结构性事实，can_control 不得为 true（否则就是伪成功）")
+		t.Fatal("非 root 且无通道时 can_control 不得为 true")
 	}
 	if env.ControlReason == "" || env.ControlHint == "" {
 		t.Fatalf("写动作不可用必须给原因与替代路径: %+v", env)
 	}
 	if !env.HasJournal {
 		t.Fatal("journalctl 探测成功时 has_journal 应为 true")
+	}
+}
+
+// TestProbeWithChannelReportsControlAvailable：注入 root-action 通道后写动作可用，
+// 且不需要原因/替代路径（避免前端显示「不可用」）。
+func TestProbeWithChannelReportsControlAvailable(t *testing.T) {
+	ops := NewService(Options{
+		Executor:   &fakeExecutor{output: "systemd 259"},
+		HasSystemd: func() bool { return true },
+		Root:       func() bool { return false },
+		RootAction: func(string, []string) ([]byte, int, error) { return nil, 0, nil },
+	})
+	env := ops.Probe(context.Background())
+	if !env.Available || !env.CanControl {
+		t.Fatalf("通道可用时 can_control 应为 true: %+v", env)
+	}
+	if env.ControlReason != "" || env.ControlHint != "" {
+		t.Fatalf("可用时不应带不可用原因: %+v", env)
 	}
 }
 
