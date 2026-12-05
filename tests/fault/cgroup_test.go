@@ -19,14 +19,18 @@ package fault
 // 真实注入仍由 KORE_REAL_FAULT=1 门控。
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pengtang1024/kore-plugin-service/internal/svcop"
 )
 
 const (
@@ -173,4 +177,99 @@ func readSmallFile(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// TestCgroupPidsLimit 是 pids 控制器类真实注入：
+// pids.max 不是斩杀线，只会让新的 fork/clone 返回 EAGAIN。这里把插件进程（当前
+// 测试进程承载 svcop 生产读路径）移入委派子树，把 pids.max 收到当前任务数，
+// 断言生产 List 返回可读的 fork 失败而不是 panic/伪成功；插件进程保持存活；
+// 解除限制后同一调用恢复正常。
+func TestCgroupPidsLimit(t *testing.T) {
+	skipUnlessReal(t, "systemctl", "KORE_REAL_FAULT=1 command -v systemctl")
+
+	cgroupDir := createFaultCgroup(t, "service-pids")
+	pidsMax := filepath.Join(cgroupDir, "pids.max")
+	currentPath := filepath.Join(cgroupDir, "pids.current")
+	if _, err := os.Stat(pidsMax); err != nil {
+		t.Skipf("委派子树未启用 pids 控制器（%v），跳过 pids 软限用例", err)
+	}
+
+	// 最初所属 cgroup：本用例把自身移入子树，结束时必须移回，清理函数才不会
+	// 把测试进程自己当成残留 pid 杀掉。
+	original := filepath.Join("/sys/fs/cgroup", selfCgroupPath(t))
+	movePidInto(t, cgroupDir, os.Getpid())
+	t.Cleanup(func() {
+		if err := os.WriteFile(filepath.Join(original, "cgroup.procs"),
+			[]byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+			t.Logf("移回原 cgroup 失败（残留检查会暴露）: %v", err)
+		}
+	})
+
+	restore := func() {
+		if err := os.WriteFile(pidsMax, []byte("max"), 0); err != nil {
+			t.Logf("恢复 pids.max=max 失败: %v", err)
+		}
+	}
+	t.Cleanup(restore)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	svc := svcop.NewService(svcop.Options{})
+	if env := svc.Probe(ctx); !env.Available {
+		t.Skipf("生产探测判定 systemd 不可用（%s），跳过 pids 软限用例", env.Reason)
+	}
+
+	// 收紧到当前任务数：现有线程不受影响，但任何新 fork/clone 都会 EAGAIN。
+	rawCurrent, err := os.ReadFile(currentPath)
+	if err != nil {
+		t.Skipf("读取 pids.current 失败（%v），跳过 pids 软限用例", err)
+	}
+	limit := strings.TrimSpace(string(rawCurrent))
+	if _, err := strconv.Atoi(limit); err != nil {
+		t.Skipf("pids.current=%q 不是整数，跳过 pids 软限用例", limit)
+	}
+	if err := os.WriteFile(pidsMax, []byte(limit), 0); err != nil {
+		t.Skipf("写 pids.max=%s 失败（%v），跳过 pids 软限用例", limit, err)
+	}
+
+	// 生产读路径真实 fork systemctl：pids.max 已满，fork 必须失败且原因可读。
+	_, _, forkErr := svc.List(ctx, "failed")
+	if forkErr == nil {
+		t.Fatal("pids.max 收紧后生产 List 仍成功，说明没有真实触发 fork 失败")
+	}
+	if !isForkRefusal(forkErr.Error()) {
+		t.Fatalf("fork 失败应返回可读内核原因（EAGAIN/ENOMEM），实际: %v", forkErr)
+	}
+	t.Logf("pids 软限事实：pids.max=%s；生产 List 返回可读错误: %v", limit, forkErr)
+
+	// 插件进程本身存活，且纯计算路径仍可用。
+	if err := syscall.Kill(os.Getpid(), 0); err != nil {
+		t.Fatalf("pids 收紧后插件进程应存活，kill(pid,0)=%v", err)
+	}
+	if _, msg := svcop.ValidateUnitName("nginx.service"); msg != "" {
+		t.Fatalf("插件进程存活但纯计算路径异常: %s", msg)
+	}
+
+	// 解除限制后同一生产调用必须恢复。
+	restore()
+	items, env, err := svc.List(ctx, "failed")
+	if err != nil {
+		t.Fatalf("解除 pids.max 后生产 List 未恢复: %v", err)
+	}
+	if !env.Available {
+		t.Fatal("解除限制后环境快照应仍可用")
+	}
+	t.Logf("pids 限制解除后生产 List 恢复正常（failed 单元 %d 个）", len(items))
+}
+
+// isForkRefusal 识别 pids.max 打满时内核给出的真实 fork 失败原因。
+func isForkRefusal(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, marker := range []string{"resource temporarily unavailable", "cannot allocate memory", "fork/exec"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
