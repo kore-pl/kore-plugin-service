@@ -12,8 +12,8 @@
 //  2. 超时：真实慢命令（sleep）跑在生产 context 预算下被终止，断言 DeadlineExceeded
 //     归到 E_UPSTREAM 且调用在预算内返回。
 //  3. 磁盘满：向 /dev/full 真实写入得到内核 ENOSPC，断言写失败被识别（不是静默吞）。
-//  4. cgroup 超限：systemd-run --user --scope -p MemoryMax=32M -p MemorySwapMax=0
-//     下真实触发内核 OOM/内存上限，断言子进程非零退出被结构化上报。
+//  4. cgroup 软限：在委派子树内收紧 memory.high（memory.max 保持 max），真实触发
+//     内核高水位节流，断言进程不被杀、oom/oom_kill 恒为 0。
 //
 // 真实注入用例由 KORE_REAL_FAULT=1 门控（与兄弟仓同口径）：CI 默认只跑
 // 「执行面故障 → 协议错误码」的映射断言（不依赖宿主特权），置 1 才跑真实内核行为。

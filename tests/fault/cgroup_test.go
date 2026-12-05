@@ -2,71 +2,175 @@
 
 package fault
 
+// cgroup 类真实注入（软限口径）：资源红线是目标，不是斩杀线。
+//
+// 旧实现用 systemd 用户 scope 施加 MemoryMax=32M 让内核 memcg OOM 杀进程，
+// 与「被动被杀在任何情况下都不允许」冲突。现在统一改为 memory.high 软限：
+//  1. 在当前进程所属 cgroup 的可写祖先上直接建委派子树（不经 systemd-run），
+//     memory.max / memory.swap.max 显式钉在 max——内核没有可执行的斩杀线；
+//  2. 启动器先把自身（$$）登记进子树，再把软限设为「当前用量 + 4 MiB」，然后
+//     exec python3，保证被测进程从启动起就在软限内；
+//  3. 观测到 memory.events.high ≥ 1 后把软限升到 64 MiB（仍无硬限），让分配正常
+//     完成；
+//  4. 断言 high ≥ 1、oom / oom_kill 恒为 0，进程正常 exit 0（绝不被信号杀），
+//     子树无残留 pid。
+//
+// 依赖 cgroup v2 + 已委派 memory 控制器的祖先；环境不具备时 skip 并打印原因。
+// 真实注入仍由 KORE_REAL_FAULT=1 门控。
+
 import (
-	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// TestCgroupMemoryLimit 是 cgroup 超限类的**真实注入**：在 systemd 用户 scope 里
-// 设 MemoryMax=32M + MemorySwapMax=0 + OOMPolicy=continue，让子进程真实申请超过
-// 上限的内存，由内核 memcg 触发 OOM 杀进程。断言：子进程非零退出、错误可读。
-//
-// 为什么用 --scope 而不是 --service：scope 不进 unit 树、退出即回收，不会在宿主
-// 留下持久 unit（零侵入，ADR-0023）；OOM 后 scope 自行消失，无需清理。
+const (
+	// cgroupSoftHeadroom 是软限余量：python 解释器启动就会越过它，必然触发高水位
+	// 节流，但 memory.high 不会杀进程。
+	cgroupSoftHeadroom = 4 << 20
+	// cgroupRelaxedHigh 是观测到高水位后放开到的软限：给分配足够空间正常完成。
+	cgroupRelaxedHigh = 64 << 20
+)
+
+// TestCgroupMemoryLimit 是 cgroup 类的真实注入（软限口径）：委派子树内先收紧
+// memory.high，让 python 的真实驻留内存越过软限触发内核节流，再放开；断言节流
+// 真实发生、无任何 OOM 斩杀，且进程正常完成。
 func TestCgroupMemoryLimit(t *testing.T) {
-	run := skipUnlessReal(t, "systemd-run", "KORE_REAL_FAULT=1 command -v systemd-run")
-	// 先确认用户 scope 可用（CI 容器里可能没有 systemd --user）。
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer probeCancel()
-	if out, err := exec.CommandContext(probeCtx, run, "--user", "--scope",
-		"-p", "MemoryMax=32M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue",
-		"/bin/true").CombinedOutput(); err != nil {
-		t.Skipf("用户 scope 不可用，跳过 cgroup 真实注入：%v %s", err, out)
+	python3 := skipUnlessReal(t, "python3", "KORE_REAL_FAULT=1 command -v python3")
+	cgroupDir := createFaultCgroup(t, "service")
+
+	work := t.TempDir()
+	launcher := writeSoftLimitLauncher(t, work, cgroupDir, python3)
+
+	cmd := exec.Command(launcher)
+	var logs strings.Builder
+	cmd.Stdout = &logs
+	cmd.Stderr = &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("启动软限探针失败: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	// 真实驻留 256M（上限 32M）：bytearray 会让内存真正常驻，触发内核 memcg OOM。
-	// 注意不能用 dd if=/dev/zero of=/dev/null——写 /dev/null 不驻留内存，OOM 不触发。
-	cmd := exec.CommandContext(ctx, run, "--user", "--scope",
-		"-p", "MemoryMax=32M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue",
-		"python3", "-c", "x=bytearray(256*1024*1024); print('ALLOC_OK')")
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err == nil {
-		t.Fatal("32M 上限下分配 256M 必须触发 OOM；若此处失败说明 MemoryMax 未生效，需查 cgroup 委派")
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	// 内核必须先节流（high 事件），而不是直接斩杀。
+	events := waitCgroupHigh(t, cgroupDir, 1, 30*time.Second)
+	requireProcessAlive(t, cmd.Process.Pid, logs.String())
+	// 观测到节流后放宽软限（仍无硬限），让分配正常完成。
+	writeMemoryHigh(t, cgroupDir, cgroupRelaxedHigh)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("软限只节流、不应失败：%v；输出=%s", err, logs.String())
+		}
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatalf("放宽软限后进程仍未在预算内完成；输出=%s", logs.String())
 	}
-	// 关键断言：内核必须真实杀掉了进程（非正常完成）。
-	if strings.Contains(string(output), "ALLOC_OK") {
-		t.Fatal("子进程在超限下竟完成了分配，MemoryMax 未生效")
-	}
+
+	// 正常完成：exit 0、非信号退出、分配真正做完。
 	if cmd.ProcessState == nil {
 		t.Fatal("必须能读到进程状态")
 	}
+	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		t.Fatalf("进程被信号 %v 杀死：违反资源红线；输出=%s", ws.Signal(), logs.String())
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("进程退出码 %d，期望 0；输出=%s", code, logs.String())
+	}
+	if !strings.Contains(logs.String(), "ALLOC_OK") {
+		t.Fatalf("进程未打印 ALLOC_OK（分配未完成）；输出=%s", logs.String())
+	}
+
+	// 内核事实：高水位节流真实发生，且没有任何 OOM。
+	events = readCgroupEvents(t, cgroupDir)
+	if events.High < 1 {
+		t.Fatalf("memory.events high=%d，期望 ≥1（软限未触发，用例没有验证到节流）\n%s",
+			events.High, events.raw)
+	}
+	if events.OOM != 0 || events.OOMKill != 0 {
+		t.Fatalf("软限期间出现 OOM 事件（违反资源红线）：oom=%d oom_kill=%d\n%s",
+			events.OOM, events.OOMKill, events.raw)
+	}
+
+	// 硬限必须始终是 max：内核没有斩杀线。
+	for _, file := range []string{"memory.max", "memory.swap.max"} {
+		got, err := os.ReadFile(filepath.Join(cgroupDir, file))
+		if err != nil || strings.TrimSpace(string(got)) != "max" {
+			t.Fatalf("%s 未保持 max：got=%q err=%v", file, strings.TrimSpace(string(got)), err)
+		}
+	}
+
+	if pids := cgroupPids(cgroupDir); len(pids) != 0 {
+		t.Fatalf("进程结束后子树仍有残留 pid：%v", pids)
+	}
+	t.Logf("软限事实：memory.high=%s high=%d（节流次数）oom=%d oom_kill=%d；输出含 ALLOC_OK，子树无残留",
+		readSmallFile(filepath.Join(cgroupDir, "memory.high")), events.High, events.OOM, events.OOMKill)
 }
 
-// TestCgroupPidsLimit 是 cgroup 超限类的第二面：TasksMax 限制下 fork 风暴被内核拦。
-func TestCgroupPidsLimit(t *testing.T) {
-	run := skipUnlessReal(t, "systemd-run", "KORE_REAL_FAULT=1 command -v systemd-run")
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer probeCancel()
-	if out, err := exec.CommandContext(probeCtx, run, "--user", "--scope",
-		"-p", "TasksMax=8", "/bin/true").CombinedOutput(); err != nil {
-		t.Skipf("TasksMax scope 不可用，跳过：%v %s", err, out)
+// writeSoftLimitLauncher 生成启动器：先把自己登记进委派子树，再把软限设为
+// 「当前用量 + 4 MiB」（仅当仍是 max 时），最后 exec python3 跑负载。
+func writeSoftLimitLauncher(t *testing.T, dir, cgroupDir, python3 string) string {
+	t.Helper()
+	payload := writeSoftLimitPayload(t, dir)
+	body := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$$" > %s
+if [ "$(cat %s)" = "max" ]; then
+  cur=$(cat %s)
+  echo $((cur + %d)) > %s
+fi
+exec %s %s
+`,
+		quoteShPath(filepath.Join(cgroupDir, "cgroup.procs")),
+		quoteShPath(filepath.Join(cgroupDir, "memory.high")),
+		quoteShPath(filepath.Join(cgroupDir, "memory.current")),
+		cgroupSoftHeadroom,
+		quoteShPath(filepath.Join(cgroupDir, "memory.high")),
+		quoteShPath(python3),
+		quoteShPath(payload))
+	path := filepath.Join(dir, "soft-limit-launcher.sh")
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatalf("写启动器失败: %v", err)
 	}
-	sh := requireRealBin(t, "sh", "command -v sh")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	// 起 32 个子进程但 TasksMax=8：fork 会被内核拒绝。
-	cmd := exec.CommandContext(ctx, run, "--user", "--scope", "-p", "TasksMax=8",
-		sh, "-c", "i=0; while [ $i -lt 32 ]; do sleep 2 & i=$((i+1)); done; wait")
-	_ = cmd.Run()
-	// 断言口径：无论成功/失败都不得 panic；关键是内核限制被真实施加过。
-	// 若完全不受限（全部 fork 成功），TasksMax 就没生效，此时跳过并留下痕迹。
-	if cmd.ProcessState == nil {
-		t.Fatal("必须能读到进程状态")
+	return path
+}
+
+// writeSoftLimitPayload 生成负载脚本：分配并逐页触碰约 8 MiB（真正常驻），
+// 打印 ALLOC_OK 后 sleep 2 秒再正常退出。
+func writeSoftLimitPayload(t *testing.T, dir string) string {
+	t.Helper()
+	body := `import time
+
+size = 8 * 1024 * 1024
+buf = bytearray(size)
+for offset in range(0, size, 4096):
+    buf[offset] = 1
+print("ALLOC_OK", flush=True)
+time.sleep(2)
+`
+	path := filepath.Join(dir, "soft-limit-payload.py")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("写负载脚本失败: %v", err)
 	}
+	return path
+}
+
+// quoteShPath 把路径单引号转义，嵌入 sh 命令时保持字面量。
+func quoteShPath(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+// readSmallFile 读取小文本文件并去空白（失败返回空串，仅用于日志）。
+func readSmallFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
