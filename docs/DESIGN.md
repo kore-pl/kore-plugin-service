@@ -15,9 +15,10 @@
 | 开机启动项 | `service.startup.list` | ✅ |
 | 危险单元清单 | `service.protected` | ✅ |
 | 环境探测 | `service.environment` | ✅ |
-| 启停 / 自启 / drop-in 写 | `start`/`stop`/`restart`/`reload`/`enable`/`disable`/`config.set` | ⛔ `E_UNSUPPORTED` |
+| 启停 / 自启 | `start`/`stop`/`restart`/`reload`/`enable`/`disable` | ✅（ADR-0073 形状，见 §2） |
+| drop-in 写 | `config.set` | ⛔ `E_UNSUPPORTED`（内核无 file_write 类别与 daemon-reload 形状） |
 
-## 2. 为什么写动作不可用（根因，不是借口）
+## 2. 写动作的权限路径（2026-12-02 起已打通 6 个 systemctl 动词）
 
 三条事实叠在一起，构成结构性阻塞：
 
@@ -29,10 +30,15 @@
 `registry/validate.go` 的 `validateRootActions → privilege.ValidateAction → ValidateRootAction`
 直接拒绝（`E_INVALID`），插件根本装不上。
 
-**结论**：写动词无法声明 ⇒ 没有可用的提权通道 ⇒ 写方法只能返回结构化不可用。
-这是既定权限模型的直接后果。要改必须先在 `kore` 仓走 ADR 扩形状表（ADR-0022 复审条件
-第 1 条原文就写着「出现需要写操作的第 4 个命令（例如 `systemctl restart` 的真实消费者）」
-⇒ 重评），不是在本仓能绕过去的。
+**结论（已随 ADR-0073 改变）**：上述阻塞在 2026-12-02 由 **ADR-0073** 解除——形状表新增
+「固定动词 + unit 走受控 Tail」一组（`start`/`stop`/`restart`/`reload`/`enable`/`disable`
+后接 `shapeWritableServiceUnit`），受保护单元（`kore.service`、`systemd-*`、`dbus*`、`ssh*`、
+`sshd*`）在**形状层**照样拒绝，普通业务单元放行并由插件做 `danger_ack` 二次确认。
+
+因此本仓 6 个写动词已可用：经内核 root-action 通道执行固定 argv + 运行期追加 unit，
+执行后回读 `ActiveState` / `UnitFileState` 校验，不符即失败——不把「命令退出 0」当生效。
+`config.set` 仍返回 `E_UNSUPPORTED`：内核尚无对应的 `file_write` 类别与 `daemon-reload` 形状，
+按 ADR-0073 §3.4 口径如实拒绝，不做伪成功。
 
 ## 3. 读路径怎么实现
 
@@ -74,7 +80,7 @@ systemctl cat ssh.service                                  → exit 0
 
 ## 6. 残余风险（必须披露）
 
-1. **写能力缺失**：用户从「服务管理」页看不到启停按钮生效——这是既定权限模型的结果，UI 必须显式说明而不是灰按钮不说话。
+1. ~~**写能力缺失**~~ → **已解除（ADR-0073，2026-12-02）**：6 个 `systemctl` 写动词经内核 root-action 执行并回读校验，受保护单元在形状层就拒绝、业务单元需 `danger_ack` 二次确认。仍缺的是 `config.set`（写 drop-in）：内核没有对应的 `file_write` 类别与 `daemon-reload` 形状，按 ADR-0073 §3.4 如实返回 `E_UNSUPPORTED`，UI 需显式说明补齐路径而不是灰按钮不说话。
 2. **内存读数精度**：`MemoryCurrent` 对部分单元回报 `[not set]`，此时返回 `-1`（UI 显示「—」），不是 0。
 3. **日志行数**：详情页的 `log_lines` 是最近 24h 的统计（上限 1 万行），不是全量历史。
 4. **模板单元的自启状态**：`list-unit-files` 对模板单元（`getty@.service`）报的是模板本身的状态，实例（`getty@tty1.service`）可能不同；本版本按文件报，未做实例级展开。
