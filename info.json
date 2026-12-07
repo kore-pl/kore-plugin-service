@@ -2,7 +2,7 @@
   "id": "service",
   "name": "服务管理插件",
   "description": "systemd 单元列表 / 详情 / 日志 / 配置只读查看，以及 start / stop / restart / reload / enable / disable 受控写：低权进程经内核 root-action 通道执行（固定动词 + unit 走受控 Tail），执行后回读 ActiveState / UnitFileState 校验，回读不符即报错；受保护单元需 danger_ack 二次确认。drop-in 写入（config.set）暂无内核受控写类别，如实返回 E_UNSUPPORTED。",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -38,7 +38,34 @@
   "scenario_tags": [
     "ops"
   ],
-  "size_bytes": 2833237,
+  "presets": [
+    {
+      "id": "start",
+      "label": "启动服务",
+      "method": "service.start"
+    },
+    {
+      "id": "restart",
+      "label": "重启服务",
+      "method": "service.restart"
+    },
+    {
+      "id": "stop",
+      "label": "停止服务",
+      "method": "service.stop"
+    },
+    {
+      "id": "enable",
+      "label": "开机自启",
+      "method": "service.enable"
+    },
+    {
+      "id": "logs",
+      "label": "查看日志",
+      "method": "service.logs"
+    }
+  ],
+  "size_bytes": 2833218,
   "requires_root": false,
   "root_actions": [
     {
