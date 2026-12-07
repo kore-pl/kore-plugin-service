@@ -2,6 +2,11 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 维护。
 
+## 0.2.1 (2026-12-07)
+
+- feat(info): 补 `presets` 预置操作清单——启动/重启/停止服务、开机自启、查看日志共 5 条。
+  本字段无运行时消费者（非协议字段），但属商店与预设编辑器的可用性元数据（G-33 A2）。
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
