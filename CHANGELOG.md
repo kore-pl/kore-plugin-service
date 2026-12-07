@@ -2,6 +2,15 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 维护。
 
+## [0.2.2] - 2026-12-07
+
+- fix(info): **修正 `requires_root` 为 true**——本仓自 6b3c9a7 起声明了 6 条 `root_actions`
+  （systemctl start/stop/restart/reload/enable/disable），但 `requires_root` 仍是 false。
+  内核校验 `len(root_actions)>0 && !requires_root` 即判 `E_INVALID`，导致**从商店安装直接失败**：
+  `安装失败: info.json 校验失败：声明了 root_actions 必须同时设置 requires_root:true`。
+  这是装不上的硬阻断，不是体验问题。
+- chore: 版本 bump 0.2.1 → 0.2.2；`info.json` / `manifest.json` 同步。
+
 ## 0.2.1 (2026-12-07)
 
 - feat(info): 补 `presets` 预置操作清单——启动/重启/停止服务、开机自启、查看日志共 5 条。
