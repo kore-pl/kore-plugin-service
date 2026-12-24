@@ -2,6 +2,10 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/) 维护。
 
+## [0.2.3] - 2026-12-24
+
+- 抬 `requires_kore` 上界至 `<0.3.0`，兼容内核 0.2.0；按 RELEASE.md §1 因 `info.json` 改变 dist sha 做 patch bump。
+
 ## [0.2.2] - 2026-12-07
 
 - fix(info): **修正 `requires_root` 为 true**——本仓自 6b3c9a7 起声明了 6 条 `root_actions`
